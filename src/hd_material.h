@@ -1,6 +1,8 @@
 #ifndef TD5_HD_MATERIAL_H
 #define TD5_HD_MATERIAL_H
 
+#include "vid_brdf.h"
+
 // one response table supplies native metadata and shader constants
 #define HD_SURFACE_MATERIALS(X) \
     X(RUBBER, 0.88, 0.035, 0.0, 0.0) \
@@ -40,20 +42,11 @@ static HD_SURFACE_RESPONSE hd_surface_response(HD_SURFACE surface)
 #define HD_SURFACE_GLSL_ROW(name, r, f, c, h) ",vec4(" #r "," #f "," #c "," #h ")"
 #define HD_SURFACE_GLSL "const vec4 surfaceProfiles[]=vec4[](vec4(0.0)" HD_SURFACE_MATERIALS(HD_SURFACE_GLSL_ROW) ");"
 
-// both direct light owners use the same layered response
+// both direct light owners use the shared BRDF with game-owned coat settings
 #define HD_SURFACE_BRDF_GLSL \
-    "float surfaceFresnel(float f0,float cosine){return f0+(1.0-f0)*pow(1.0-clamp(cosine,0.0,1.0),5.0);}" \
-    "float surfaceLobe(float roughness,float f0,float nl,float nv,float nh,float vh){" \
-    "float a=max(0.04,roughness*roughness),a2=a*a,d=nh*nh*(a2-1.0)+1.0;" \
-    "float distribution=a2/(3.14159265*d*d),k=(roughness+1.0)*(roughness+1.0)*0.125;" \
-    "float geometry=nv/(nv*(1.0-k)+k)*nl/(nl*(1.0-k)+k);" \
-    "return distribution*geometry*surfaceFresnel(f0,vh)/(4.0*max(nv,0.0001));}" \
-    "float surfaceSpecular(vec4 profile,vec3 n,vec3 v,vec3 l){" \
-    "if(profile.y<=0.0&&profile.z<=0.0)return 0.0;float nl=max(dot(n,l),0.0),nv=max(dot(n,v),0.0001);" \
-    "vec3 h=(l+v)*inversesqrt(max(dot(l+v,l+v),0.000001));float nh=max(dot(n,h),0.0),vh=max(dot(v,h),0.0);" \
-    "float coat=profile.z;return (profile.y>0.0?surfaceLobe(profile.x,profile.y,nl,nv,nh,vh):0.0)*(1.0-coat*surfaceFresnel(0.04,nv))+" \
-    "coat*surfaceLobe(0.12,0.04,nl,nv,nh,vh);}" \
-    "float surfaceTransmission(vec4 profile,float nv){return 1.0-0.25*profile.z*surfaceFresnel(0.04,nv);}"
+    VID_BRDF_GLSL \
+    "float surfaceSpecular(vec4 profile,vec3 n,vec3 v,vec3 l){return vidBrdfSpecular(profile.xyz,vec2(0.12,0.04),n,v,l);}" \
+    "float surfaceTransmission(vec4 profile,float nv){return vidBrdfTransmission(profile.z,nv,0.04,0.25);}"
 
 // bounds are native128x256 body-image UVs, reviewed against original artwork
 static HD_SURFACE hd_car_surface(unsigned car, unsigned u0, unsigned v0, unsigned u1, unsigned v1)

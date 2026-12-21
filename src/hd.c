@@ -5,6 +5,7 @@
 
 #include "game.h"
 #include "hd.h"
+#include "hd_flares.h"
 #include "hd_scene_material.h"
 #include "hd_draw_slots.h"
 #include "hd_material.h"
@@ -14,6 +15,7 @@
 #include "hd_track.h"
 #include "psx_gpu.h"
 #include "vid_psx_sampling.h"
+#include "vid_reflection.h"
 
 #if defined(_MSC_VER)
     #pragma function(fmod)
@@ -25,6 +27,8 @@ enum
     HD_UI_MESH_VERTICES = 1536,
     HD_BLEND_PASSES = 5
 };
+
+static HD_FLARES *flare_visibility[HD_VIEWS];
 
 // measured upper sky and horizon source colors, indexed by LEVEL number minus
 // one
@@ -627,9 +631,6 @@ typedef struct HD_MODEL_DRAW
     float depth_offset;
     sint32 fading_out;
     VECTORF hub_normal;
-    VECTORF hub_anchor;
-    float hub_cue[4];
-    float hub_far[3];
     sint32 hub_lit;
 } HD_MODEL_DRAW;
 
@@ -948,6 +949,8 @@ static struct
     VID_SHADER *shader;
     VID_MATERIAL *material[HD_VIEWS];
     HD_POSE camera;
+    VEC3F origin[HD_VIEWS];
+    float clip[HD_VIEWS][2];
     uint64 serial[HD_VIEWS], captures;
     uint32 ready[HD_VIEWS], faces, view;
     uint64 presentation;
@@ -1488,7 +1491,13 @@ static const char texture_fragment_source[] = HD_SUN_SHADOW_GLSL "flat in uvec4 
                                                                  "surfaceDetail(albedo);color.rgb=surfaceLights("
                                                                  "albedo,surfaceLight(shadowLight(color.rgb*uParams[0].y)));color.rgb=wetRoad(color.rgb);color.a*=uParams[0].z;outColor=vidFog(color);}\n";
 
-static const char world_vertex_source[] = HD_DRAW_SLOTS_GLSL "uniform vec4 uFog[3];\n"
+#define HD_VERTEX_FOG_GLSL \
+    "vec2 radialFog(vec3 position){float n=uFog[0].x,f=uFog[0].y,h=uFog[0].z;" \
+    "if(n<=0.0||f<=n||h<=f)return vec2(0.0);float d=length(position);" \
+    "vec2 fog=clamp(vec2(log(max(d,n)/n)/log(f/n)," \
+    "log(max(d,f)/f)/log(h/f)),0.0,1.0);return fog*fog;}\n"
+
+static const char world_vertex_source[] = HD_DRAW_SLOTS_GLSL "uniform vec4 uFog[3];\n" HD_VERTEX_FOG_GLSL
                                           "layout(location=0) in vec4 aPos;layout(location=1) in vec2 aUV;"
                                           "layout(location=2) in vec4 aColor;layout(location=3) in vec4 aNormal;"
                                           "layout(location=4) in vec4 aExtra;\n"
@@ -1574,20 +1583,11 @@ static const char world_vertex_source[] = HD_DRAW_SLOTS_GLSL "uniform vec4 uFog[
                                           "vShadowNormal),0.000001)),uDraw[HD_U_SUN_DIRECTION].xyz),0.0);vSunExtra=uDraw[HD_U_SUN_COLOR].w!=0.0?"
                                           "vec3(0.0):max(illumination-uDraw[HD_U_SUN_AMBIENT].rgb-uDraw[HD_U_SUN_COLOR].rgb*direct,vec3(0.0));}"
                                           "else color*=illumination;"
-                                          "if(uDraw[HD_U_HUB_NORMAL].w!=0.0){vec4 anchor=vec4(uDraw[HD_U_HUB_ANCHOR].xyz,1.0);float "
-                                          "z=clamp(dot(uDraw[HD_U_OBJECT2],anchor)/uDraw[HD_U_HUB_CUE].y,0.0,65535.0);"
-                                          "float q=min(131071.0,uDraw[HD_U_HUB_CUE].x*65536.0/max(z,0.00001));"
-                                          "float cue=clamp((q*uDraw[HD_U_HUB_ANCHOR].w+uDraw[HD_U_HUB_FAR].w)/16777216.0,0.0,1.0);"
-                                          "color+=cue*clamp(uDraw[HD_U_HUB_FAR].rgb-color,vec3(-32768.0/"
-                                          "(16.0*255.0)),vec3(32767.0/(16.0*255.0)));}"
                                           "color=clamp(color,vec3(0.0),vec3(1.0));}"
                                           "if(uDraw[HD_U_AMBIENT].w>=0.0)color=vec3(uDraw[HD_U_AMBIENT].w);else if(uDraw[HD_U_AMBIENT].w<-1.0)color*= -1.0-uDraw[HD_U_AMBIENT].w;"
                                           "vPage.z|=8u;vColor=vec4(color,uDraw[HD_U_DRAW_COLOR].w);vUV=uv;vDepth=p.z;vFog=vec2(0.0)"
                                           ";"
-                                          "if(uFog[0].y>uFog[0].x){float d=length(p);"
-                                          "vFog=clamp(vec2(log(max(d,uFog[0].x)/uFog[0].x)/log(uFog[0].y/uFog[0].x),"
-                                          "log(max(d,uFog[0].y)/uFog[0].y)/log(uFog[0].z/"
-                                          "uFog[0].y)),0.0,1.0);vFog*=vFog;}}\n";
+                                          "vFog=radialFog(p);}\n";
 
 static const char scene_batch_fragment_source[] = HD_SUN_SHADOW_GLSL "flat in uvec4 vPage;flat in uvec2 vRect;\n"
                                                                      "void main(){uint flags=vPage.z;float "
@@ -1613,7 +1613,7 @@ static const char scene_batch_fragment_source[] = HD_SUN_SHADOW_GLSL "flat in uv
                                                                      "coverage)*((flags&2u)!=0u?vec3(1.0):surfaceTint(modulation)),surfaceLight(shadowLight(color)));"
                                                                      "outColor=vidFog(vec4(wetRoad(color),vColor.a*texel.a*uParams[0].z));}\n";
 
-static const char police_vertex_source[] = "uniform vec4 uFog[3];\n"
+static const char police_vertex_source[] = "uniform vec4 uFog[3];\n" HD_VERTEX_FOG_GLSL
                                            "layout(location=0) in vec4 aPos;"
                                            "out vec2 vUV;out vec4 vColor;out float vDepth;out vec2 vFog;"
                                            "flat out uvec4 vPage;flat out uvec2 vRect;uniform vec4 uDraw[12];\n"
@@ -1622,10 +1622,6 @@ static const char police_vertex_source[] = "uniform vec4 uFog[3];\n"
                                            "p=vec3(dot(uDraw[0],anchor),dot(uDraw[1],anchor),dot(uDraw[2],anchor));"
                                            "int "
                                            "part=int(aPos.z);vUV=vec2(0.0);vColor=vec4(0.0);vDepth=p.z;vFog=vec2(0.0);"
-                                           "if(uFog[0].y>uFog[0].x){float d=length(p);"
-                                           "vFog=clamp(vec2(log(max(d,uFog[0].x)/uFog[0].x)/log(uFog[0].y/uFog[0].x),"
-                                           "log(max(d,uFog[0].y)/uFog[0].y)/log(uFog[0].z/"
-                                           "uFog[0].y)),0.0,1.0);vFog*=vFog;}"
                                            "vPage=uvec4(uint(uDraw[7].x),uint(uDraw[7].y),0u,uint(uDraw[7].z)|(uint("
                                            "uDraw[7].w)<<8));vRect=uvec2(uDraw[8].xy);"
                                            "float raw=p.z/uDraw[8].z;float order=raw*0.25;"
@@ -1650,7 +1646,7 @@ static const char police_vertex_source[] = "uniform vec4 uFog[3];\n"
                                            "color=part==1?uDraw[10]:uDraw[11];vColor=vec4(color.rgb*(1.0-aPos.w)/"
                                            "255.0,1.0);"
                                            "vPage.z=uint(part==1?uDraw[10].w:uDraw[3].z);}"
-                                           "p.xy+=offset*p.z/uDraw[5].xy;vec4 projection=uDraw[3];"
+                                           "p.xy+=offset*p.z/uDraw[5].xy;vFog=radialFog(p);vec4 projection=uDraw[3];"
                                            "float "
                                            "depth=(projection.w+1.0)/(projection.w-1.0)*p.z-2.0*projection.w/"
                                            "(projection.w-1.0);"
@@ -2991,6 +2987,10 @@ void hd_suspend(void)
 
 void hd_reset(void)
 {
+    for (uint32 view = 0; view < HD_VIEWS; ++view)
+    {
+        hd_flares_reset(flare_visibility[view]);
+    }
     set_color_pass(HD_PASS_MAIN, NULL, NULL);
     hd_post_reset();
     for (uint32 view = 0; view < HD_VIEWS; ++view)
@@ -3078,6 +3078,11 @@ void hd_free(void)
     HD_WORLD_MESH *world;
     uint32 pass;
     hd_reset();
+    for (uint32 view = 0; view < HD_VIEWS; ++view)
+    {
+        hd_flares_free(flare_visibility[view]);
+        flare_visibility[view] = NULL;
+    }
     free_submit_lists();
     free_instances();
     free_histories();
@@ -4696,6 +4701,15 @@ static void draw_sun(HD_MODEL_DRAW *draw, sint32 emit_flares)
 
 void hd_flare_textures(const uint8 *const textures[2])
 {
+    const HD_FLARES_CONFIG config = {HD_FLARES_PASSTHROUGH};
+    for (uint32 view = 0; view < HD_VIEWS; ++view)
+    {
+        if (flare_visibility[view] == NULL)
+        {
+            flare_visibility[view] = hd_flares_create(&config);
+            XASSERT(flare_visibility[view] != NULL);
+        }
+    }
     memcpy(&hd.flares[0], textures[0], sizeof(hd.flares[0]));
     memcpy(&hd.flares[1], textures[1], sizeof(hd.flares[1]));
     hd.flares_valid = 1;
@@ -6237,20 +6251,12 @@ void hd_lit_wheel_quad(const VECTORF points[4], const HD_TEXTURE *texture, const
 {
     uint32 before = hd.model_count;
     HD_MODEL_DRAW *draw;
-    uint32 row;
     hd_solid_quad(points, texture, colors, 1);
     if (before == hd.model_count)
         return;
     draw = &hd.model_draws[hd.model_count - 1];
     draw->hub_lit = 1;
     draw->hub_normal = (VECTORF){normal->vx / 4096.0f, normal->vy / 4096.0f, normal->vz / 4096.0f};
-    draw->hub_anchor = points[3];
-    draw->hub_cue[0] = (float)(sint16)xport_gte_read_control(27);
-    draw->hub_cue[1] = (float)(sint32)xport_gte_read_control(28);
-    draw->hub_cue[2] = (float)model_render.proj_distance;
-    draw->hub_cue[3] = (float)(1u << (model_render.coord_shift & 31));
-    for (row = 0; row < 3; ++row)
-        draw->hub_far[row] = (sint32)xport_gte_read_control(21 + row) / (16.0f * 255.0f);
     capture_lighting(draw);
 }
 
@@ -7498,6 +7504,11 @@ static void submit_model(const HD_MODEL_DRAW *draw, uint32 phase, const HD_SCENE
     uniforms[HD_U_PROJECTION][1] = 2.0f * projection.y / view->reference.h;
     uniforms[HD_U_PROJECTION][2] = 1.0f;
     uniforms[HD_U_PROJECTION][3] = draw->far_plane;
+    if (color_pass.kind == HD_PASS_CUBE)
+    {
+        uniforms[HD_U_PROJECTION][2] = player_cube.clip[player_cube.view][0];
+        uniforms[HD_U_PROJECTION][3] = player_cube.clip[player_cube.view][1];
+    }
     uniforms[HD_U_VIEWPORT][0] = 2.0f * (projection.center_x - view->reference.x) / view->reference.w - 1.0f;
     uniforms[HD_U_VIEWPORT][1] = 1.0f - 2.0f * (projection.center_y - view->reference.y) / view->reference.h;
     uniforms[HD_U_VIEWPORT][2] = projection.center_x;
@@ -7519,15 +7530,7 @@ static void submit_model(const HD_MODEL_DRAW *draw, uint32 phase, const HD_SCENE
         uniforms[HD_U_HUB_NORMAL][1] = draw->hub_normal.vy;
         uniforms[HD_U_HUB_NORMAL][2] = draw->hub_normal.vz;
         uniforms[HD_U_HUB_NORMAL][3] = 1.0f;
-        uniforms[HD_U_HUB_ANCHOR][0] = draw->hub_anchor.vx;
-        uniforms[HD_U_HUB_ANCHOR][1] = draw->hub_anchor.vy;
-        uniforms[HD_U_HUB_ANCHOR][2] = draw->hub_anchor.vz;
-        uniforms[HD_U_HUB_ANCHOR][3] = draw->hub_cue[0];
-        for (row = 0; row < 3; ++row)
-            uniforms[HD_U_HUB_FAR][row] = draw->hub_far[row];
-        uniforms[HD_U_HUB_FAR][3] = draw->hub_cue[1];
-        uniforms[HD_U_HUB_CUE][0] = draw->hub_cue[2];
-        uniforms[HD_U_HUB_CUE][1] = draw->hub_cue[3];
+
     }
     vid_viewport(view->viewport);
     uniforms[HD_U_PREV_LIGHT0][3] = draw->depth_bias;
@@ -7548,6 +7551,11 @@ static void submit_model(const HD_MODEL_DRAW *draw, uint32 phase, const HD_SCENE
         for (row = 0; row < 3; ++row)
             for (column = 0; column < 3; ++column)
                 uniforms[HD_U_PREV_COLOR0 + row][column] = rotation.m[column][row];
+        for (row = 0; row < 3; ++row)
+            uniforms[HD_U_HUB_ANCHOR][row] = camera.position.v[row] - player_cube.origin[cube_view].v[row];
+        uniforms[HD_U_HUB_FAR][0] = player_cube.clip[cube_view][0];
+        uniforms[HD_U_HUB_FAR][1] = player_cube.clip[cube_view][1];
+        uniforms[HD_U_HUB_FAR][2] = 1.0f / HD_CUBE_RESOLUTION;
         uniforms[HD_U_ENV_MODE][1] = player_cube.reflection_strength;
         vid_uniforms(&uniforms[HD_U_OBJECT0][0], 72);
         bind_scene_material(player_cube.material[cube_view]);
@@ -8548,7 +8556,14 @@ static sint32 sun_layout(const HD_UI_DRAW *draw, float layout[16])
         return 0;
     layout[12] += (x - sun->half_width) * sun->factor;
     layout[13] += (y - sun->half_height) * sun->factor;
-    layout[14] = floorf((2048.0f - depth) / 16.0f) / 255.0f;
+    HD_FLARES_RESULT visibility;
+    sint32 resolved = hd_flares_resolve(flare_visibility[draw->view], NULL, &visibility);
+    XASSERT(resolved);
+    if (!resolved)
+    {
+        return 0;
+    }
+    layout[14] = floorf((2048.0f - depth) / 16.0f) / 255.0f * visibility.constant_visibility;
     return 1;
 }
 
@@ -9749,9 +9764,41 @@ static void capture_sun_shadow(void)
         ++sun_shadow.captures;
 }
 
+static sint32 capture_cube_face(void *context, const VID_CUBE_FACE *face)
+{
+    MATRIXF rotation;
+    IdentityMatrixf(&rotation);
+    memcpy(rotation.m, face->rotation, sizeof(rotation.m));
+    MatrixQuatf(&rotation, &player_cube.camera.rotation);
+    QuatMatrixf(&player_cube.camera.rotation, &player_cube.camera_matrix);
+    for (uint32 view = 0; view < hd.views; ++view)
+    {
+        hd.viewports[view].viewport = (VID_RECT){0, 0, (sint32)face->size, (sint32)face->size};
+        hd.viewports[view].reference_aspect = 1.0f;
+    }
+    scene_batch_cursor = &scene_batch_banks[1 + player_cube.view];
+    if (face->index == 0)
+    {
+        upload_vram();
+        player_cube.recording = 1;
+        submit_world();
+        player_cube.recording = 0;
+    }
+    else
+    {
+        for (uint32 index = 0; index < player_cube.command_count; ++index)
+        {
+            const HD_CUBE_COMMAND *command = &player_cube.commands[index];
+            submit_model(&hd.model_draws[command->draw_index], command->phase, command->batched ? &command->batch : NULL);
+        }
+        vid_fog(NULL);
+    }
+    ++player_cube.faces;
+    return 1;
+}
+
 static void capture_player_cube(uint32 player_view)
 {
-    static const float basis[6][9] = {{0, 0, -1, 0, 1, 0, 1, 0, 0}, {0, 0, 1, 0, 1, 0, -1, 0, 0}, {1, 0, 0, 0, 0, -1, 0, 1, 0}, {1, 0, 0, 0, 0, 1, 0, -1, 0}, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {-1, 0, 0, 0, 1, 0, 0, 0, -1}};
     static const char vertex[] = HD_SURFACE_GLSL "uniform vec4 uDraw[32];layout(location=0) in vec4 aPos;layout(location=3) in vec4 aNormal;"
                                                  "out vec3 viewPosition;out vec3 viewNormal;flat out vec4 profile;out float gain;"
                                                  "out vec2 vUV;out vec4 vColor;out float vDepth;out vec2 vFog;"
@@ -9763,16 +9810,15 @@ static void capture_player_cube(uint32 player_view)
                                                  "gl_Position=vec4(p.x*uDraw[3].x+uDraw[4].x*p.z,-p.y*uDraw[3].y+uDraw[4].y*p.z,z,p.z);"
                                                  "if(uDraw[31]!=vec4(0.0))gl_Position.z=dot(uDraw[31],vec4(p,1.0));"
                                                  "vUV=vec2(0.0);vColor=vec4(1.0);vDepth=p.z;vFog=vec2(0.0);}";
-    static const char fragment[] = "in vec3 viewPosition;in vec3 viewNormal;flat in vec4 profile;in float gain;uniform vec4 uDraw[32];"
-                                   "void main(){vec3 n=normalize(viewNormal),v=-normalize(viewPosition);float nv=abs(dot(n,v));vec3 r=reflect(-v,n);vec3 ray=vec3(dot(uDraw[26].xyz,r),dot(uDraw[27].xyz,r),dot(uDraw[28].xyz,r));"
-                                   "float grazing=pow(1.0-nv,5.0),fresnel=0.4+0.6*grazing;float coat=0.25*profile.z;"
-                                   "vec3 base=textureLod(uTex,ray,2.0*profile.x*profile.x).rgb;"
-                                   "if(coat>0.0){vec3 top=textureLod(uTex,ray,0.0).rgb;float f=0.04+0.96*grazing;base=mix(base,top,coat*f);}"
-                                   "outColor=vec4(base,0.375*gain*fresnel);}";
+    static const char fragment[] = VID_CUBE_REFLECTION_GLSL VID_CUBE_PARALLAX_GLSL "uniform highp samplerCube uAux0;in vec3 viewPosition;in vec3 viewNormal;flat in vec4 profile;in float gain;uniform vec4 uDraw[32];"
+                                   "void main(){float nv=abs(dot(normalize(viewNormal),-normalize(viewPosition)));"
+                                   "vec3 ray=vidCubeRay(viewPosition,viewNormal,uDraw[26].xyz,uDraw[27].xyz,uDraw[28].xyz);"
+                                   "vec3 offset=vec3(dot(uDraw[26].xyz,viewPosition),dot(uDraw[27].xyz,viewPosition),dot(uDraw[28].xyz,viewPosition))+uDraw[20].xyz;"
+                                   "ray=vidCubeParallaxRay(uAux0,ray,offset,uDraw[21].xy,uDraw[21].z,vec4(1.0,0.25,0.03,0.0001));"
+                                   "vec3 base=vidCubeSurface(uTex,ray,profile.x,2.0,0.25*profile.z,nv,0.04);"
+                                   "outColor=vec4(base,0.9*gain*vidCubeFresnel(nv,0.08));}";
     HD_VIEW saved[HD_VIEWS];
     HD_POSE car;
-    uint32 face, view;
-    sint32 completed;
     if (!hd.race_frame || hd.paused || !hd.model_count)
         return;
     XASSERT(player_view < hd.views);
@@ -9781,7 +9827,7 @@ static void capture_player_cube(uint32 player_view)
     if (!player_cube.target[player_view])
     {
         VID_MATERIAL_DATA *data;
-        player_cube.target[player_view] = vid_target_create_cube(HD_CUBE_RESOLUTION);
+        player_cube.target[player_view] = vid_target_create_cube_depth(HD_CUBE_RESOLUTION);
         if (!player_cube.shader)
             player_cube.shader = vid_shader_create_cube(vertex, fragment);
         player_cube.material[player_view] = vid_mat_create();
@@ -9789,6 +9835,9 @@ static void capture_player_cube(uint32 player_view)
         data = vid_mat_data(player_cube.material[player_view]);
         data->shader = player_cube.shader;
         data->texture = vid_target_texture(player_cube.target[player_view]);
+        data->aux[0] = vid_target_depth_texture(player_cube.target[player_view]);
+        XASSERT(data->aux[0] != NULL);
+        data->aux_filter[0] = VID_FILTER_NEAREST;
         vid_tex_set_mip_levels(data->texture, 3);
         data->filter = VID_FILTER_ANISOTROPIC;
         data->blend = VID_BLEND_ALPHA;
@@ -9814,63 +9863,18 @@ static void capture_player_cube(uint32 player_view)
     set_color_pass(HD_PASS_CUBE, &player_cube.camera, &player_cube.camera_matrix);
     player_cube.faces = 0;
     player_cube.command_count = 0;
-    if (!vid_begin(hd.clear[0], hd.clear[1], hd.clear[2]))
-    {
-        set_color_pass(HD_PASS_MAIN, NULL, NULL);
-        return;
-    }
-    upload_vram();
-    for (face = 0; face < 6; ++face)
-    {
-        MATRIXF rotation;
-        completed = face ? vid_target_next_part(face) : vid_target_select_cube_face(player_cube.target[player_view], 0);
-        XASSERT(completed);
-        if (!completed)
-        {
-            vid_cancel();
-            break;
-        }
-        scene_batch_cursor = &scene_batch_banks[color_pass.kind == HD_PASS_CUBE ? 1 + player_cube.view : 0];
-        IdentityMatrixf(&rotation);
-        memcpy(rotation.m, basis[face], sizeof(rotation.m));
-        MatrixQuatf(&rotation, &player_cube.camera.rotation);
-        QuatMatrixf(&player_cube.camera.rotation, &player_cube.camera_matrix);
-        for (view = 0; view < hd.views; ++view)
-        {
-            hd.viewports[view].viewport = (VID_RECT){0, 0, HD_CUBE_RESOLUTION, HD_CUBE_RESOLUTION};
-            hd.viewports[view].reference_aspect = 1.0f;
-        }
-        if (!face)
-        {
-            player_cube.recording = 1;
-            submit_world();
-            player_cube.recording = 0;
-        }
-        else
-        {
-            for (uint32 index = 0; index < player_cube.command_count; ++index)
-            {
-                const HD_CUBE_COMMAND *command = &player_cube.commands[index];
-                submit_model(&hd.model_draws[command->draw_index], command->phase, command->batched ? &command->batch : NULL);
-            }
-            vid_fog(NULL);
-        }
-        ++player_cube.faces;
-    }
-    if (player_cube.faces == 6)
-    {
-        completed = vid_end();
-        XASSERT(completed);
-        if (!completed)
-            player_cube.faces = 0;
-    }
-    else
-        vid_cancel();
+    player_cube.clip[player_view][0] = 1.0f;
+    player_cube.clip[player_view][1] = hd_far_plane();
+    sint32 completed = vid_cube_capture(player_cube.target[player_view], hd.clear, capture_cube_face, NULL);
+    XASSERT(completed);
+    if (!completed)
+        player_cube.faces = 0;
     set_color_pass(HD_PASS_MAIN, NULL, NULL);
     memcpy(hd.viewports, saved, sizeof(saved));
     player_cube.ready[player_view] = player_cube.faces == 6;
     if (!player_cube.ready[player_view])
         return;
+    player_cube.origin[player_view] = player_cube.camera.position;
     player_cube.serial[player_view] = hd.motion_serial;
     ++player_cube.captures;
 }
